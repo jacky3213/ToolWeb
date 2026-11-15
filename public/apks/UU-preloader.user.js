@@ -1,10 +1,10 @@
 // ==UserScript==
 // @name         小說預讀器 (Novel Preloader)
 // @namespace    https://github.com/jacky3213
-// @version      3.6
+// @version      3.8
 // @updateURL    https://raw.githubusercontent.com/jacky3213/ToolWeb/main/public/apks/UU-preloader.user.js
 // @downloadURL  https://raw.githubusercontent.com/jacky3213/ToolWeb/main/public/apks/UU-preloader.user.js
-// @description  預讀章數可調（5–30）、無縫滾動連載、閱讀模式（夜間/字級/行距）、鍵盤快捷鍵（←/→/P）、進度智慧跳轉、右側導航面板（支援 uukanshu.cc、twkan.com 及 69shu 家族鏡像站自動偵測；@connect * 僅用於同站章節抓取）
+// @description  預讀章數可調（5–30）、無縫滾動連載、閱讀模式（夜間/字級/行距）、鍵盤快捷鍵（←/→/P）、手機左右點按翻頁、進度智慧跳轉、右側導航面板（初始預讀完成後自動收合，不遮擋正文）、內容清理（去廣告/防盜版干擾段）、支援 uukanshu.cc、twkan.com 及 69shu 家族鏡像站自動偵測；@connect * 僅用於同站章節抓取
 // @author       K7
 // @match        https://uukanshu.cc/book/*/*
 // @match        https://twkan.com/txt/*/*
@@ -466,6 +466,12 @@
         panel.classList.toggle('collapsed');
         toggleBtn.textContent = panel.classList.contains('collapsed') ? '+' : '–';
     });
+    // [v3.7] 收合/展開輔助：初始預讀完成後自動收合，避免面板遮擋正文；使用者隨時點 + 展開
+    // 註：start() 的 early-return（無下一章/非同書）刻意不收合——保持展開讓 blockReason 失敗原因可見（手機無 console）
+    function setPanelCollapsed(c) {
+        panel.classList.toggle('collapsed', c);
+        toggleBtn.textContent = c ? '+' : '–';
+    }
 
     const navItems = [];
     let nextBatchLi = null;
@@ -573,7 +579,35 @@
             });
             if (n.hasAttribute('id')) n.removeAttribute('id');
         });
-        return clone.innerHTML;
+        // [v3.8] 內容清理：移除盜版站常見廣告/防盜版干擾段落
+        // 原則「寧留勿刪」：只刪「高置信度廣告」——特徵詞須成對出現或為強信號，
+        // 避免誤刪正文短對話（如「他打賞了十兩銀子」「把書放回書架」）。
+        // 1) 高置信度整段廣告：命中「網址/域名 + 記住/收藏/防盜」等組合，或含明確廣告詞
+        const AD_BLOCK_RE = [
+            /(?:網址|域名|地址|站點)\s*[:：為是]?\s*\S*\s*(?:請|務必)?\s*(?:記住|收藏|保存|訪問|加入)/,
+            /(?:請|務必)\s*(?:記住|收藏|加入書籤|保存)\s*(?:本站|本?域名|本?網址|小說)/,
+            /(?:防盜|防採集|防爬|未經授權|轉載|章節錯誤)(?:版|章節|章|內容|網)/,        // 強信號；限定後綴避免誤刪「防盜門/防盜窗」正文
+            /(?:最新|備用|永久|唯一|正確|手機)\s*(?:網址|域名|地址)/,                          // 網址廣告，單獨即刪
+            /(?:點擊|按|Ctrl\s*\+?\s*D)\s*(?:收藏|加入|保存)\s*(?:本站|書架|書籤)/,
+            /(?:安全|無毒|無錯|無彈窗|綠色|純淨)\s*(?:小說|閱讀|站)\s*(?:網址|域名|地址)?/,
+        ];
+        const collectBlock = (n) => {
+            // 葉子節點直接取自身文字；有子節點則取深層文字（涵蓋 <p><b>廣告</b></p> 這種包一層的情況）
+            const t = (n.textContent || '').replace(/\s+/g, '');
+            if (t.length > 80 || t.length === 0) return;          // 長段落＝正文；空段落交下方重排
+            // 有塊級子節點（正文段落）不整段刪，只處理真正葉子／輕量 inline 包裝
+            const hasBlockChild = [...n.children].some(c => /^(P|DIV|UL|OL|TABLE|BLOCKQUOTE|H[1-6])$/.test(c.tagName));
+            if (hasBlockChild) return;
+            if (AD_BLOCK_RE.some(re => re.test(t))) n.remove();
+        };
+        clone.querySelectorAll('p, div, span, li').forEach(collectBlock);
+        // 2) 移除正文常見防盜版干擾字（半形/全形混排、零寬字元、inline 網址標記）
+        //    uukanshu/twkan 等站偶在段中塞「請記住本站域名」「(adsbygoogle)」等 inline 標記
+        const cloneHtml = clone.innerHTML;
+        return cloneHtml
+            .replace(/[‌‍﻿]/g, '')                        // 零寬連字/零寬不連字/BOM
+            .replace(/(?:&nbsp;|\u00a0)+/g, ' ')
+            .replace(/\s*\|\s*(?:最新|備用)?\s*(?:網址|域名|小說|本站)\s*[^\s<]*\s*/gi, '');
     }
     // 回傳 'inserted'（新插入）| 'exists'（已存在）| 'fail'（容器不存在）—— [#2 MINOR-4] 三態區分
     function appendChapter(url, title, innerHTML, nextUrl) {
@@ -780,8 +814,9 @@
 
     /* ===== [修#5 + 互斥鎖] 唯一的預讀入口：try/finally 保護 ===== */
     // [整合 MAJOR-2] setBusy 已於 renderCount 區統一定義（渲染權威集中），此處僅呼叫
-    async function runPreload(url, count) {
+    async function runPreload(url, count, opts) {
         if (loading || !url) return 0;             // [#2 M-1] 回傳實際插入數（0 = 無進度）
+        const autoCollapse = !!(opts && opts.autoCollapse);   // [v3.7] 初始預讀完成後自動收合面板
         loading = true;
         setBusy(true);
         try {
@@ -794,6 +829,11 @@
         catch (err) { console.error('❌ 預讀流程異常:', err); lastBatchAppended = 0; lastBatchFailed = !aborted; return 0; }
         finally {
             loading = false; setBusy(false); updateActive(); armAutoPreload();   // [#2] 批次結束重新佈防
+            // [v3.7] 僅「初始預讀」且有實際進度時自動收合；手動「再預讀」/自動接力批次保持展開
+            if (autoCollapse && lastBatchAppended > 0 && !panel.classList.contains('collapsed')) {
+                setPanelCollapsed(true);
+                console.log('📦 初始預讀完成，面板已自動收合（點 + 可展開）');
+            }
         }
     }
     moreBtn.addEventListener('click', () => {
@@ -965,6 +1005,57 @@
         if (handled) { e.preventDefault(); e.stopImmediatePropagation(); }
     }, { capture: true });                                               // [N2] capture 搶在站方 bubble handler 前
 
+    /* ===== [v3.8] 手機左右點按翻頁：點右側往下翻（下一章）、點左側往上翻（上一章） =====
+       僅觸屏裝置啟用（coarse pointer + touch 型別雙保險）；點按與滑動用位移/時長閾值區分，
+       避免攔截正常滾動、連結點擊、文字選取。翻頁直接複用 goNextChapter/goPrevChapter，
+       與鍵盤 →/← 同一套邏輯（優先在已預讀章節間平滑滾動，無內容才真實導航）。 */
+    const isCoarsePointer = (() => { try { return matchMedia('(pointer:coarse)').matches; } catch (e) { return false; } })();
+    const TAP_EDGE_FRACTION = 0.25;              // 左右各 25% 螢幕為翻頁熱區
+    const TAP_MOVE_TOLERANCE = 12;               // 位移 > 12px 視為滑動
+    const TAP_TIME_LIMIT = 400;                  // 按壓 > 400ms 視為長按/拖曳
+    function isTapSafeTarget(el) {
+        if (!(el instanceof Element)) return false;
+        if (el.closest('#uu-nav-panel')) return true;                     // 面板內點按（目錄/按鈕）不翻頁
+        if (el.closest('a[href], button, input, textarea, select, label, [contenteditable="true"]')) return true;
+        // 文字選取範圍內不翻頁，避免「想複製卻跳章」
+        const sel = window.getSelection && window.getSelection();
+        if (sel && !sel.isCollapsed) return true;
+        return false;
+    }
+    if (isCoarsePointer) {
+        let tapStart = null;
+        document.addEventListener('pointerdown', (e) => {
+            if (e.pointerType !== 'touch') return;                        // 只攔觸控，滑鼠/筆不處理
+            if (isTapSafeTarget(e.target)) return;
+            const x = e.clientX, y = e.clientY;
+            const w = innerWidth;
+            // 僅左右邊緣熱區追蹤，中間區域不介入（保留原生捲動/選取）
+            if (x > w * TAP_EDGE_FRACTION && x < w * (1 - TAP_EDGE_FRACTION)) return;
+            // [v3.8 P2] 已有追蹤中的手指時，第二指（捏合/縮放）不覆蓋追蹤
+            if (tapStart) return;
+            tapStart = { id: e.pointerId, x, y, t: Date.now(), dir: x <= w * TAP_EDGE_FRACTION ? 'prev' : 'next' };
+        }, { capture: true, passive: true });
+        document.addEventListener('pointermove', (e) => {
+            if (!tapStart || e.pointerId !== tapStart.id) return;
+            const dx = e.clientX - tapStart.x, dy = e.clientY - tapStart.y;
+            if (dx * dx + dy * dy > TAP_MOVE_TOLERANCE * TAP_MOVE_TOLERANCE) tapStart = null;   // 位移超閾 → 滑動
+        }, { capture: true, passive: true });
+        document.addEventListener('pointerup', (e) => {
+            if (!tapStart || e.pointerId !== tapStart.id) return;
+            if (!e.isPrimary) { tapStart = null; return; }                 // [v3.8] 非主指抬起（捏合副指）→ 取消
+            const elapsed = Date.now() - tapStart.t;
+            const dir = tapStart.dir;
+            tapStart = null;
+            if (elapsed > TAP_TIME_LIMIT) return;                          // 長按 → 不翻
+            const handled = dir === 'next' ? goNextChapter() : goPrevChapter();
+            if (handled) { e.preventDefault(); e.stopImmediatePropagation(); }
+        }, { capture: true });
+        // 手指移出視窗/多指/系統手勢 → 取消追蹤
+        document.addEventListener('pointercancel', (e) => {
+            if (tapStart && e.pointerId === tapStart.id) tapStart = null;
+        }, { capture: true, passive: true });
+    }
+
     function start() {
         const titleEl = document.querySelector(SITE.titleSelector);
         const nextLink = findNextLink(document);
@@ -993,7 +1084,7 @@
         }
         continueUrl = cu;                          // [修#5] 先初始化：首輪失敗仍可重試
         setNextBatchItem(continueUrl);
-        runPreload(continueUrl, preloadCount);
+        runPreload(continueUrl, preloadCount, { autoCollapse: true });   // [v3.7] 初始預讀完成自動收合
     }
     if (document.readyState === 'complete') start();
     else window.addEventListener('load', start);
