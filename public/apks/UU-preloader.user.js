@@ -1,10 +1,10 @@
 // ==UserScript==
 // @name         小說預讀器 (Novel Preloader)
 // @namespace    https://github.com/jacky3213
-// @version      3.8
+// @version      3.8.1
 // @updateURL    https://raw.githubusercontent.com/jacky3213/ToolWeb/main/public/apks/UU-preloader.user.js
 // @downloadURL  https://raw.githubusercontent.com/jacky3213/ToolWeb/main/public/apks/UU-preloader.user.js
-// @description  預讀章數可調（5–30）、無縫滾動連載、閱讀模式（夜間/字級/行距）、鍵盤快捷鍵（←/→/P）、手機左右點按翻頁、進度智慧跳轉、右側導航面板（初始預讀完成後自動收合，不遮擋正文）、內容清理（去廣告/防盜版干擾段）、支援 uukanshu.cc、twkan.com 及 69shu 家族鏡像站自動偵測；@connect * 僅用於同站章節抓取
+// @description  預讀章數可調（5–30）、無縫滾動連載、閱讀模式（夜間/字級/行距）、鍵盤快捷鍵（←/→/P）、手機左右點按翻頁（滾動一屏，不跨章）、進度智慧跳轉、右側導航面板（初始預讀完成後自動收合，不遮擋正文）、內容清理（去廣告/防盜版干擾段）、支援 uukanshu.cc、twkan.com 及 69shu 家族鏡像站自動偵測；@connect * 僅用於同站章節抓取
 // @author       K7
 // @match        https://uukanshu.cc/book/*/*
 // @match        https://twkan.com/txt/*/*
@@ -1005,22 +1005,27 @@
         if (handled) { e.preventDefault(); e.stopImmediatePropagation(); }
     }, { capture: true });                                               // [N2] capture 搶在站方 bubble handler 前
 
-    /* ===== [v3.8] 手機左右點按翻頁：點右側往下翻（下一章）、點左側往上翻（上一章） =====
+    /* ===== [v3.8] 手機左右點按翻頁：點右側往下翻一屏、點左側往上翻一屏 =====
        僅觸屏裝置啟用（coarse pointer + touch 型別雙保險）；點按與滑動用位移/時長閾值區分，
-       避免攔截正常滾動、連結點擊、文字選取。翻頁直接複用 goNextChapter/goPrevChapter，
-       與鍵盤 →/← 同一套邏輯（優先在已預讀章節間平滑滾動，無內容才真實導航）。 */
+       避免攔截正常滾動、連結點擊、文字選取。翻頁＝純滾動一屏（scrollBy），不跨章、
+       不觸發預讀跳轉——章節切換仍由無縫滾動自動接力處理。 */
     const isCoarsePointer = (() => { try { return matchMedia('(pointer:coarse)').matches; } catch (e) { return false; } })();
     const TAP_EDGE_FRACTION = 0.25;              // 左右各 25% 螢幕為翻頁熱區
     const TAP_MOVE_TOLERANCE = 12;               // 位移 > 12px 視為滑動
     const TAP_TIME_LIMIT = 400;                  // 按壓 > 400ms 視為長按/拖曳
+    const PAGE_OVERLAP = 0.9;                    // 每屏滾動 90% 高度，保留 10% 重疊避免視覺斷層
     function isTapSafeTarget(el) {
         if (!(el instanceof Element)) return false;
         if (el.closest('#uu-nav-panel')) return true;                     // 面板內點按（目錄/按鈕）不翻頁
         if (el.closest('a[href], button, input, textarea, select, label, [contenteditable="true"]')) return true;
-        // 文字選取範圍內不翻頁，避免「想複製卻跳章」
+        // 文字選取範圍內不翻頁，避免「想複製卻跳頁」
         const sel = window.getSelection && window.getSelection();
         if (sel && !sel.isCollapsed) return true;
         return false;
+    }
+    function tapPage(dir) {                       // dir: 'next'（下一屏，往下滾）| 'prev'（上一屏，往上滾）
+        const delta = Math.round(innerHeight * PAGE_OVERLAP);
+        window.scrollBy({ top: dir === 'next' ? delta : -delta, behavior: 'smooth' });
     }
     if (isCoarsePointer) {
         let tapStart = null;
@@ -1047,8 +1052,8 @@
             const dir = tapStart.dir;
             tapStart = null;
             if (elapsed > TAP_TIME_LIMIT) return;                          // 長按 → 不翻
-            const handled = dir === 'next' ? goNextChapter() : goPrevChapter();
-            if (handled) { e.preventDefault(); e.stopImmediatePropagation(); }
+            tapPage(dir);
+            e.preventDefault(); e.stopImmediatePropagation();
         }, { capture: true });
         // 手指移出視窗/多指/系統手勢 → 取消追蹤
         document.addEventListener('pointercancel', (e) => {
