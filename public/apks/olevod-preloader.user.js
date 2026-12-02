@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Olevod 影片預載器 (Video Preloader)
 // @namespace    https://github.com/jacky3213
-// @version      1.3.1
+// @version      1.3.2
 // @license      MIT
 // @updateURL    https://raw.githubusercontent.com/jacky3213/ToolWeb/main/public/apks/olevod-preloader.user.js
 // @downloadURL  https://raw.githubusercontent.com/jacky3213/ToolWeb/main/public/apks/olevod-preloader.user.js
@@ -22,6 +22,15 @@
  * 安裝方式：
  * 1. 開啟 Tampermonkey 管理面板 → 「+」新增腳本 → 貼上本檔全部內容 → 儲存 (Ctrl+S)
  * 2. 重新整理 Olevod / Gimy 影片頁，播放器右下角會出現「⚡ 預載」小面板
+ *
+ * v1.3.2 修復（Olevod 預載進度極慢 / 停住）：
+ * - 分片下載支援 HTTP 206：部分 CDN（nginx slice 模組）對無 Range 的請求也回 206，
+ *   舊版只認 200，每片都失敗並觸發退避 → 預載停擺；改為讀取內容後以 200 存入快取
+ * - 失敗分片不再直接跳過：舊版 pl.next 照樣推進，留下預載洞（播放到該處必卡）；
+ *   現在同分片連續 3 次失敗才暫時跳過，之前會持續重試
+ * - 失敗原因寫入 Console（狀態碼 / 快取寫入錯誤，10 秒節流），方便診斷 CDN 封鎖
+ * - Olevod 主動偵測 fallback：Tampermonkey 注入晚於播放器首次 m3u8 請求時，
+ *   改掃 performance resource entries 找出播放清單並主動解析（120 秒上限）
  *
  * v1.3.1 修復：
  * - Gimy 預載偶爾卡在「等待播放清單」：iframe 內注入時機晚於 hls.js 首次 m3u8 請求時，
@@ -110,6 +119,9 @@
   let busy = false;
   let cacheRef = null;
   let paused = LS.get(LS_PAUSED, '0') === '1';
+  // 分片連續失敗計數：3 次才跳過（留洞），之前 1 次就跳過會造成預載洞
+  const SEG_GIVE_UP = 3;
+  const segFails = new Map();
 
   // 統計
   const stats = { bytes: 0, hits: 0, misses: 0, totalFails: 0 };
@@ -218,6 +230,7 @@
     session = { key, gen, playlists: new Map(), segSet: new Set(), consecFails: 0, totalFails: 0 };
     nextPrefetch = null;
     nextSet.clear();
+    segFails.clear();
     cacheRef = null; // 讓 getCache 重新打開新 key 對應的快取
   }
 
@@ -275,30 +288,44 @@
 
   /* ===================== 下載與統計 ===================== */
 
+  // 失敗原因節流記錄（同一原因 10 秒只打一條 log，避免洗版）
+  const failLogged = new Map();
+  function logFail(url, reason) {
+    const now = Date.now();
+    if (now - (failLogged.get(reason) || 0) > 10000) {
+      failLogged.set(reason, now);
+      console.warn('[Video Preloader] 分片下載失敗（' + reason + '）:', url.slice(0, 140));
+    }
+  }
+
   async function downloadSegment(url) {
     const cache = await getCache();
     if (!cache) return false;
     let r;
-    try { r = await origFetch(url); } catch (e) { return false; }
-    // Cache API 不接受 206 / opaque 回應，一律要求 200
-    if (!r.ok || r.status !== 200) {
-      try { if (r.body) r.body.cancel(); } catch (e) {}
-      return false;
+    try { r = await origFetch(url); } catch (e) { logFail(url, 'network'); return false; }
+    // 快取：Cache API 只收 200。部分 CDN（nginx slice）對無 Range 請求也回 206，
+    // 讀成 buffer 後包成 200 Response 再存，不再視為失敗
+    if (r.ok && (r.status === 200 || r.status === 206)) {
+      try {
+        const buf = await r.arrayBuffer();
+        const ct = r.headers.get('content-type') || 'video/MP2T';
+        await cache.put(url, new Response(buf, { status: 200, headers: { 'content-type': ct, 'content-length': String(buf.byteLength) } }));
+        stats.bytes += buf.byteLength;
+        sizes.set(url, buf.byteLength);
+        const now = Date.now();
+        speedSamples.push({ t: now, b: buf.byteLength });
+        while (speedSamples.length && now - speedSamples[0].t > 10000) speedSamples.shift();
+        return true;
+      } catch (e) {
+        // 快取寫入失敗（配額 / 分區儲存）：持續退避且無法預載，必須讓使用者看得到原因
+        logFail(url, 'cache-put: ' + ((e && e.message) || e));
+        return false;
+      }
     }
-    const size = parseInt(r.headers.get('content-length') || '0', 10);
-    try {
-      await cache.put(url, r);
-    } catch (e) {
-      try { if (r.body) r.body.cancel(); } catch (e2) {}
-      return false;
-    }
-    const real = size || 0;
-    stats.bytes += real;
-    sizes.set(url, real);
-    const now = Date.now();
-    speedSamples.push({ t: now, b: real });
-    while (speedSamples.length && now - speedSamples[0].t > 10000) speedSamples.shift();
-    return true;
+    // 非 2xx：記錄狀態碼（403 = 熱鏈保護 / 429 = 限流 等）
+    logFail(url, 'HTTP ' + r.status);
+    try { if (r.body) r.body.cancel(); } catch (e) {}
+    return false;
   }
 
   function noteSuccess() {
@@ -352,13 +379,24 @@
           try {
             const hit = cache && await cache.match(j.url);
             if (session.gen !== myGen) return; // 換集後丟棄結果
-            if (!hit) {
-              if (await downloadSegment(j.url)) noteSuccess();
-              else noteFailure();
-            } else {
+            if (hit) {
               noteSuccess();
+              segFails.delete(j.url);
+              j.pl.next = Math.max(j.pl.next, j.i + 1);
+            } else if (await downloadSegment(j.url)) {
+              noteSuccess();
+              segFails.delete(j.url);
+              j.pl.next = Math.max(j.pl.next, j.i + 1);
+            } else {
+              // 失敗不推進 next（下個 tick 重試）；連續 SEG_GIVE_UP 次才跳過留洞
+              noteFailure();
+              const n = (segFails.get(j.url) || 0) + 1;
+              segFails.set(j.url, n);
+              if (n >= SEG_GIVE_UP) {
+                console.warn('[Video Preloader] 分片連續 ' + n + ' 次下載失敗，暫時跳過:', j.url.slice(0, 140));
+                j.pl.next = Math.max(j.pl.next, j.i + 1);
+              }
             }
-            j.pl.next = Math.max(j.pl.next, j.i + 1);
             refreshUI(); // 每完成一個分片立即刷新
           } catch (e) { noteFailure(); }
         }
@@ -447,6 +485,33 @@
     setTimeout(discoverOnce, discoverDelay);
     // 120 秒後停止掃描（正常情況早就偵測到了，避免無謂消耗）
     setTimeout(discoverStop, 120000);
+  }
+
+  // Olevod 主動偵測 fallback：若 Tampermonkey 注入晚於播放器的首次 m3u8 請求，
+  // 攔截層會錯過 manifest（症狀：面板停在「等待播放清單…」）。
+  // performance resource entries 記錄了頁面所有的網路請求（含 hook 生效前的），
+  // session 遲遲未建立時從中找出 m3u8 並主動抓取解析。僅 Olevod 頂層頁需要
+  //（Gimy player 已有自己的掃描 fallback）
+  if (ROLE === 'main' && !IS_GIMY) {
+    const seenM3u8 = new Set();
+    let scanTries = 0;
+    const scanTimer = setInterval(() => {
+      try {
+        // 已偵測到實際播放清單（含 media 層）即停止
+        if (session && session.playlists.size) { clearInterval(scanTimer); return; }
+        if (++scanTries > 60) { clearInterval(scanTimer); return; } // 2s × 60 = 120 秒上限
+        if (document.readyState === 'loading') return;
+        const entries = performance.getEntriesByType('resource') || [];
+        for (const e of entries) {
+          const u = e.name || '';
+          if (u && M3U8_RE.test(u) && !seenM3u8.has(u)) {
+            seenM3u8.add(u);
+            console.info('[Video Preloader] 從 performance entries 找到播放清單:', u);
+            fetchPlaylistQuietly(u);
+          }
+        }
+      } catch (err) {}
+    }, 2000);
   }
 
   /* ===================== Gimy 播放上下文（postMessage） ===================== */
@@ -684,15 +749,29 @@
           try {
             const hit = await cache.match(seg.url);
             if (nextPrefetch !== np) return;
-            if (!hit) {
-              if (session && session.consecFails >= 3) await sleep(3000);
-              if (nextPrefetch !== np) return;
-              if (await downloadSegment(seg.url)) noteSuccess();
-              else noteFailure();
-              if (nextPrefetch !== np) return;
+            if (hit) {
+              noteSuccess();
+              segFails.delete(seg.url);
+              list.next = idx + 1;
+              progressed = true;
+            } else if (await downloadSegment(seg.url)) {
+              noteSuccess();
+              segFails.delete(seg.url);
+              list.next = idx + 1;
+              progressed = true;
+            } else {
+              // 失敗不推進（下輪重試）；連續 SEG_GIVE_UP 次才跳過
+              noteFailure();
+              const n = (segFails.get(seg.url) || 0) + 1;
+              segFails.set(seg.url, n);
+              if (n >= SEG_GIVE_UP) {
+                list.next = idx + 1;
+                progressed = true;
+              }
             }
-            list.next = idx + 1;
-            progressed = true;
+            if (nextPrefetch !== np) return;
+            // 退避：連續失敗時放慢，避免迴圈內高頻重試打站
+            if (session && session.consecFails >= 3) await sleep(3000);
             refreshUI();
           } catch (e) { noteFailure(); }
           if (paused) break;
@@ -1176,6 +1255,7 @@
     stats.bytes = 0;
     speedSamples.length = 0;
     lastEstimate = '';
+    segFails.clear();
     if (session) for (const pl of session.playlists.values()) pl.next = 0;
     // 下一集的計數器在 lists[].next 上，需一併重置並允許重新推進；
     // lists 為空（解析尚未成功）時直接丟棄，避免被誤升成 ready 後寫入假 done
