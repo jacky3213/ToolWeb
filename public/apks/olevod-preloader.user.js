@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Olevod 影片預載器 (Video Preloader)
 // @namespace    https://github.com/jacky3213
-// @version      1.3.2
+// @version      1.3.3
 // @license      MIT
 // @updateURL    https://raw.githubusercontent.com/jacky3213/ToolWeb/main/public/apks/olevod-preloader.user.js
 // @downloadURL  https://raw.githubusercontent.com/jacky3213/ToolWeb/main/public/apks/olevod-preloader.user.js
@@ -22,6 +22,16 @@
  * 安裝方式：
  * 1. 開啟 Tampermonkey 管理面板 → 「+」新增腳本 → 貼上本檔全部內容 → 儲存 (Ctrl+S)
  * 2. 重新整理 Olevod / Gimy 影片頁，播放器右下角會出現「⚡ 預載」小面板
+ *
+ * v1.3.3 修復（sub-agent review 發現）：
+ * - 修復併發抵銷重試：2 worker 併發時 i 失敗、i+1 成功會把 next 推過失敗洞，
+ *   重試永遠輪不到失敗分片；改為只允許隊頭（j.i === pl.next）推進
+ * - 206 回應驗證 Content-Range：只有涵蓋整個物件（bytes 0-(total-1)）才存快取，
+ *   截斷分片改為失敗重試，避免把壞資料存進快取造成播放異常
+ * - cache.match / 例外路徑也計入 segFails，避免例外時無限重試
+ * - 清除快取時提升 gen 讓在途 worker 結果作廢，避免清完又被舊下載寫回
+ * - performance entries fallback 改為「最新候選優先」，降低廣告 m3u8 互踢 session
+ * - injected log 版本字串同步
  *
  * v1.3.2 修復（Olevod 預載進度極慢 / 停住）：
  * - 分片下載支援 HTTP 206：部分 CDN（nginx slice 模組）對無 Range 的請求也回 206，
@@ -73,7 +83,7 @@
   window.__olevodPreloaderActive = true;
 
   // 診斷日誌：在 Console 看到「injected」代表腳本已成功注入
-  console.info('%c[Video Preloader] v1.3.1 injected @ ' + location.href, 'color:#38bdf8;font-weight:bold');
+  console.info('%c[Video Preloader] v1.3.2 injected @ ' + location.href, 'color:#38bdf8;font-weight:bold');
 
   /* ===================== 站點與角色偵測 ===================== */
   const HOST = location.hostname;
@@ -306,6 +316,16 @@
     // 快取：Cache API 只收 200。部分 CDN（nginx slice）對無 Range 請求也回 206，
     // 讀成 buffer 後包成 200 Response 再存，不再視為失敗
     if (r.ok && (r.status === 200 || r.status === 206)) {
+      if (r.status === 206) {
+        // 驗證 206 是否涵蓋整個物件，避免把截斷分片存進快取
+        const cr = r.headers.get('content-range') || '';
+        const m = cr.match(/^bytes\s+(\d+)-(\d+)\/(\d+|\*)$/i);
+        if (!m || m[3] === '*' || parseInt(m[1], 10) !== 0 || parseInt(m[2], 10) !== parseInt(m[3], 10) - 1) {
+          logFail(url, '206 partial: ' + (cr || '(無 content-range)'));
+          try { if (r.body) r.body.cancel(); } catch (e) {}
+          return false;
+        }
+      }
       try {
         const buf = await r.arrayBuffer();
         const ct = r.headers.get('content-type') || 'video/MP2T';
@@ -379,14 +399,18 @@
           try {
             const hit = cache && await cache.match(j.url);
             if (session.gen !== myGen) return; // 換集後丟棄結果
-            if (hit) {
+            let ok = !!hit;
+            if (!hit) {
+              ok = await downloadSegment(j.url);
+              if (session.gen !== myGen) return; // 下載期間可能換集/清快取
+            }
+            // 只允許「隊頭」推進 next：2 worker 併發時，若 i 失敗而 i+1 成功，
+            // Math.max(i+1) 會把 next 推過失敗洞，讓重試永遠輪不到 i。
+            // 用 j.i === j.pl.next 保證 next 只沿連續前綴前進。
+            if (ok) {
               noteSuccess();
               segFails.delete(j.url);
-              j.pl.next = Math.max(j.pl.next, j.i + 1);
-            } else if (await downloadSegment(j.url)) {
-              noteSuccess();
-              segFails.delete(j.url);
-              j.pl.next = Math.max(j.pl.next, j.i + 1);
+              if (j.i === j.pl.next) j.pl.next++;
             } else {
               // 失敗不推進 next（下個 tick 重試）；連續 SEG_GIVE_UP 次才跳過留洞
               noteFailure();
@@ -394,11 +418,20 @@
               segFails.set(j.url, n);
               if (n >= SEG_GIVE_UP) {
                 console.warn('[Video Preloader] 分片連續 ' + n + ' 次下載失敗，暫時跳過:', j.url.slice(0, 140));
-                j.pl.next = Math.max(j.pl.next, j.i + 1);
+                if (j.i === j.pl.next) j.pl.next++;
               }
             }
             refreshUI(); // 每完成一個分片立即刷新
-          } catch (e) { noteFailure(); }
+          } catch (e) {
+            // cache.match 等持續拋例外也要計數，否則無限重試
+            noteFailure();
+            try {
+              logFail(j.url, 'exception: ' + ((e && e.message) || e));
+              const n = (segFails.get(j.url) || 0) + 1;
+              segFails.set(j.url, n);
+              if (n >= SEG_GIVE_UP && j.i === j.pl.next) j.pl.next++;
+            } catch (e2) {}
+          }
         }
       };
       await Promise.all(Array.from({ length: WORKERS }, worker));
@@ -502,13 +535,20 @@
         if (++scanTries > 60) { clearInterval(scanTimer); return; } // 2s × 60 = 120 秒上限
         if (document.readyState === 'loading') return;
         const entries = performance.getEntriesByType('resource') || [];
+        // 收集本輪新出現的 m3u8，只取「最近被請求」的一個解析：
+        // 頁面側欄廣告/推薦的 m3u8 通常比播放器 manifest 更早出現，
+        // 若全部照單全收會互踢 session。持續掃描期間後到的（通常是播放器的）會覆蓋前者。
+        let best = null;
         for (const e of entries) {
           const u = e.name || '';
           if (u && M3U8_RE.test(u) && !seenM3u8.has(u)) {
             seenM3u8.add(u);
-            console.info('[Video Preloader] 從 performance entries 找到播放清單:', u);
-            fetchPlaylistQuietly(u);
+            if (!best || (e.startTime || 0) > best.t) best = { t: e.startTime || 0, url: u };
           }
+        }
+        if (best) {
+          console.info('[Video Preloader] 從 performance entries 找到播放清單:', best.url);
+          fetchPlaylistQuietly(best.url);
         }
       } catch (err) {}
     }, 2000);
@@ -773,7 +813,15 @@
             // 退避：連續失敗時放慢，避免迴圈內高頻重試打站
             if (session && session.consecFails >= 3) await sleep(3000);
             refreshUI();
-          } catch (e) { noteFailure(); }
+          } catch (e) {
+            noteFailure();
+            try {
+              logFail(seg.url, 'exception: ' + ((e && e.message) || e));
+              const n = (segFails.get(seg.url) || 0) + 1;
+              segFails.set(seg.url, n);
+              if (n >= SEG_GIVE_UP) { list.next = idx + 1; progressed = true; }
+            } catch (e2) {}
+          }
           if (paused) break;
         }
       }
@@ -1245,6 +1293,7 @@
 
   async function clearAllCache() {
     try {
+      if (session) session.gen = ++gen; // 讓在途 worker 的結果全部作廢，避免清完又被寫回
       const c = await getCache();
       if (c) {
         const keys = await c.keys();
